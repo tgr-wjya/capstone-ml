@@ -1,0 +1,28 @@
+[project]
+name = "capstone-ml"
+version = "0.1.0"
+description = "Empirical REST API SQLi/XSS ML pipeline and ONNX export for Capstone"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy>=1.26,<2.3",
+    "onnxconverter-common>=1.14",
+    "onnxmltools>=1.12",
+    "onnxruntime>=1.19",
+    "pandas>=2.2",
+    "pyarrow>=17.0",
+    "requests>=2.32",
+    "scikit-learn>=1.5,<1.7",
+    "scipy>=1.13",
+    "skl2onnx>=1.17",
+    "tqdm>=4.66",
+    "xgboost>=2.1",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
