@@ -58,3 +58,29 @@ def test_all_three_models_export_to_onnx_with_parity(tmp_path: Path) -> None:
         assert sess.get_inputs()[0].name == "features"
         diff = verify_onnx_parity(est, onnx_path, x_dense[:10], tol=1e-4)
         assert diff < 1e-4
+
+
+def test_xgb_onnx_parity_on_zero_heavy_sparse_like_input(tmp_path: Path) -> None:
+    rng = np.random.default_rng(7)
+    x_dense = np.zeros((120, 1008), dtype=np.float32)
+    x_dense[:, 0] = rng.uniform(0, 1, size=120).astype(np.float32)
+    x_dense[:, 1000] = rng.uniform(0, 5, size=120).astype(np.float32)
+    y = (x_dense[:, 0] > 0.5).astype(np.int64)
+
+    est = XGBClassifier(
+        n_estimators=20,
+        max_depth=4,
+        tree_method="hist",
+        eval_metric="logloss",
+        random_state=42,
+    ).fit(x_dense, y)
+
+    onnx_path = tmp_path / "xgb_sparse_like.onnx"
+    export_to_onnx("xgb", est, 1008, onnx_path)
+    diff = verify_onnx_parity(est, onnx_path, x_dense[:30], tol=1e-4)
+    assert diff < 1e-4
+
+    sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    probs = np.asarray(sess.run(None, {"features": x_dense[:30]})[1], dtype=np.float32)[:, 1]
+    assert float(probs.max() - probs.min()) > 0.2
+

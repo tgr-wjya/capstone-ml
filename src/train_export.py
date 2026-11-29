@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import json
 import time
 from pathlib import Path
@@ -232,12 +233,24 @@ def run_training_pipeline(processed_dir: Path, artifacts_dir: Path) -> dict:
 
     for name, cfg in configs.items():
         t0 = time.perf_counter()
-        unw = cfg["unweighted"].fit(x_train, y_train)
-        unw_val_prob = unw.predict_proba(x_val)[:, 1]
+        use_dense = name == "xgb"
+        fit_x_unw = x_train.toarray().astype(np.float32) if use_dense else x_train
+        if use_dense:
+            fit_x_bal = (
+                fit_x_unw
+                if cfg["fit_x"] is x_train
+                else cfg["fit_x"].toarray().astype(np.float32)
+            )
+        else:
+            fit_x_bal = cfg["fit_x"]
+        eval_x_val = x_val.toarray().astype(np.float32) if use_dense else x_val
+
+        unw = cfg["unweighted"].fit(fit_x_unw, y_train)
+        unw_val_prob = unw.predict_proba(eval_x_val)[:, 1]
         unw_summary = _val_summary(y_val, unw_val_prob, threshold=0.5)
 
-        bal = cfg["balanced"].fit(cfg["fit_x"], cfg["fit_y"])
-        bal_val_prob = bal.predict_proba(x_val)[:, 1]
+        bal = cfg["balanced"].fit(fit_x_bal, cfg["fit_y"])
+        bal_val_prob = bal.predict_proba(eval_x_val)[:, 1]
         tau = calibrate_threshold(y_val, bal_val_prob, max_fpr=0.01)
         bal_default = _val_summary(y_val, bal_val_prob, threshold=0.5)
         bal_cal = _val_summary(y_val, bal_val_prob, threshold=tau)
@@ -246,6 +259,10 @@ def run_training_pipeline(processed_dir: Path, artifacts_dir: Path) -> dict:
         export_to_onnx(name, bal, TOTAL_FEATURES, onnx_path)
         parity_diff = verify_onnx_parity(bal, onnx_path, val_sample_dense, tol=1e-4)
         elapsed = round(time.perf_counter() - t0, 2)
+
+        if use_dense:
+            del fit_x_unw, fit_x_bal, eval_x_val
+            gc.collect()
 
         manifest["models"][name] = {
             "onnx_path": str(onnx_path.as_posix()),
