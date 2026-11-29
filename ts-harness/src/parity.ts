@@ -9,10 +9,10 @@ interface ParityCase {
 }
 
 function main(): void {
-  const spec = loadFeatureSpec(resolve("..", "artifacts", "feature_spec.json"));
-  const cases: ParityCase[] = JSON.parse(
-    readFileSync(resolve("..", "tests", "fixtures", "parity_cases.json"), "utf-8")
-  );
+  const specPath = process.argv[2] ?? resolve("..", "tests", "fixtures", "parity_spec.json");
+  const casesPath = process.argv[3] ?? resolve("..", "tests", "fixtures", "parity_cases.json");
+  const spec = loadFeatureSpec(specPath);
+  const cases: ParityCase[] = JSON.parse(readFileSync(casesPath, "utf-8"));
 
   let maxDiff = 0;
   for (let idx = 0; idx < cases.length; idx++) {

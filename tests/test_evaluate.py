@@ -1,8 +1,9 @@
 import json
+from pathlib import Path
 
 import numpy as np
 
-from src.evaluate import compute_metrics
+from src.evaluate import _render_markdown, compute_metrics, evaluate_all
 from src.rest_eval_gen import generate_rest_eval_dataset
 
 
@@ -24,3 +25,29 @@ def test_compute_metrics_values() -> None:
     assert m["f1"] == 1.0
     assert m["fpr"] == 0.0
     assert m["roc_auc"] == 1.0
+
+
+def test_render_markdown_includes_dataset_summary() -> None:
+    sample_report = {
+        "offline_test_rows": 100,
+        "rest_eval_rows": 50,
+        "dataset_summary": {
+            "csic2010_raw_rows": 97065,
+            "srbh2020": {"raw_rows": 907815, "kept_rows": 775511, "dropped_non_sqli_xss": 132304},
+            "unified": {
+                "deduplicated_total": 253187,
+                "splits": {
+                    "train": {"total": 177230, "normal": 57204, "attack": 120026, "imbalance_ratio_neg_per_pos": 0.477},
+                    "val": {"total": 37978, "normal": 12258, "attack": 25720, "imbalance_ratio_neg_per_pos": 0.477},
+                    "test": {"total": 37979, "normal": 12258, "attack": 25721, "imbalance_ratio_neg_per_pos": 0.477},
+                },
+            },
+        },
+        "models": {},
+    }
+    md = _render_markdown(sample_report)
+    assert "Dataset & Class Imbalance Summary" in md
+    assert "253187" in md
+    assert "132304" in md
+    assert Path("src/evaluate.py").exists()
+    assert callable(evaluate_all)

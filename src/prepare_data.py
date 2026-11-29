@@ -3,14 +3,25 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import pandas as pd
 from sklearn.model_selection import train_test_split
 
-from src.features import canonicalize_request
+from src.features import XSS_KEYWORD_PATTERN, canonicalize_request, safe_url_decode
 
 _REQ_LINE_RE = re.compile(r"^(GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH)\s+(\S+)\s+HTTP/1\.[01]\s*$")
+_XSS_FALLBACK_RE = re.compile(XSS_KEYWORD_PATTERN, re.IGNORECASE)
+
+
+def _split_raw_url(raw_url: str) -> tuple[str, str]:
+    """Split URL into (path, query_string) without stripping unencoded '#' fragments."""
+    s = (raw_url or "").strip()
+    if s.startswith(("http://", "https://")):
+        scheme_end = s.find("://") + 3
+        slash_idx = s.find("/", scheme_end)
+        s = s[slash_idx:] if slash_idx != -1 else "/"
+    path_part, sep, query_part = s.partition("?")
+    return (path_part or "/"), (query_part if sep else "")
 
 
 def parse_csic_file(path: Path, label: int) -> list[dict]:
@@ -28,9 +39,7 @@ def parse_csic_file(path: Path, label: int) -> list[dict]:
             continue
         method = match.group(1)
         raw_url = match.group(2)
-        parsed = urlsplit(raw_url)
-        req_path = parsed.path or "/"
-        query_string = parsed.query or ""
+        req_path, query_string = _split_raw_url(raw_url)
 
         i += 1
         # Advance past headers until first blank line
@@ -78,12 +87,12 @@ def _extract_srbh_request_parts(df: pd.DataFrame) -> pd.DataFrame:
     queries: list[str] = []
     for u, q in zip(raw_url.tolist(), explicit_query.tolist()):
         if "?" in u and not q:
-            parsed = urlsplit(u)
-            paths.append(parsed.path or "/")
-            queries.append(parsed.query or "")
+            req_path, req_query = _split_raw_url(u)
+            paths.append(req_path)
+            queries.append(req_query)
         else:
-            parsed = urlsplit(u)
-            paths.append(parsed.path or (u if u else "/"))
+            req_path, _ = _split_raw_url(u)
+            paths.append(req_path if u else "/")
             queries.append(q)
 
     return pd.DataFrame(
@@ -146,11 +155,13 @@ def filter_srbh_dataframe(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
         )
         if code_inj_cols:
             is_code_inj = df[code_inj_cols].fillna(0).astype(float).sum(axis=1) > 0
-            combined_text = (req_df["query_string"] + " " + req_df["path"] + " " + req_df["body"]).str.lower()
-            is_xss_payload = combined_text.str.contains(
-                r"<script|onerror|onload|alert\(|prompt\(|confirm\(|javascript:|<svg|<iframe",
-                regex=True,
-                na=False,
+            decoded_texts = [
+                safe_url_decode(f"{q} {p} {b}", max_passes=2)
+                for q, p, b in zip(req_df["query_string"], req_df["path"], req_df["body"])
+            ]
+            is_xss_payload = pd.Series(
+                [bool(_XSS_FALLBACK_RE.search(t)) for t in decoded_texts],
+                index=df.index,
             )
             is_atk_arr = is_atk_arr | (is_code_inj & is_xss_payload)
 

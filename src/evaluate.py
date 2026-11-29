@@ -63,14 +63,40 @@ def _metric_delta(rest_m: dict, off_m: dict) -> dict[str, float]:
 
 
 def _render_markdown(report: dict[str, Any]) -> str:
-    lines = [
-        "# Capstone ML Evaluation & Degradation Report",
-        "",
-        "## 1. Offline Test vs. Cross-Domain REST JSON Degradation",
-        "",
-        "| Model | Threshold Mode | Split | Accuracy | Precision | Recall | F1 | ROC-AUC | FPR |",
-        "|---|---|---|---:|---:|---:|---:|---:|---:|",
-    ]
+    lines = ["# Capstone ML Evaluation & Degradation Report", ""]
+    ds = report.get("dataset_summary")
+    if ds:
+        srbh = ds.get("srbh2020", {})
+        uni = ds.get("unified", {})
+        splits = uni.get("splits", {})
+        lines.extend(
+            [
+                "## 0. Dataset & Class Imbalance Summary",
+                "",
+                f"- CSIC 2010 raw rows: {ds.get('csic2010_raw_rows', 0)}",
+                f"- SR-BH 2020 raw rows: {srbh.get('raw_rows', 0)} (kept {srbh.get('kept_rows', 0)}, dropped non-SQLi/XSS {srbh.get('dropped_non_sqli_xss', 0)})",
+                f"- Unified deduplicated rows: {uni.get('deduplicated_total', 0)}",
+                "",
+                "| Split | Total | Normal (0) | Attack (1) | Normal/Attack Ratio |",
+                "|---|---:|---:|---:|---:|",
+            ]
+        )
+        for split_name in ("train", "val", "test"):
+            sp = splits.get(split_name)
+            if sp:
+                lines.append(
+                    f"| {split_name} | {sp['total']} | {sp['normal']} | {sp['attack']} | {sp['imbalance_ratio_neg_per_pos']} |"
+                )
+        lines.append("")
+
+    lines.extend(
+        [
+            "## 1. Offline Test vs. Cross-Domain REST JSON Degradation",
+            "",
+            "| Model | Threshold Mode | Split | Accuracy | Precision | Recall | F1 | ROC-AUC | FPR |",
+            "|---|---|---|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
     for model_name, data in report["models"].items():
         for mode_label, key in (("default (0.5)", "default_05"), (f"calibrated ({data['calibrated_threshold']})", "calibrated")):
             for split_name in ("offline_test", "rest_eval"):
@@ -102,7 +128,7 @@ def _render_markdown(report: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "## 3. Class Imbalance Validation Ablation (from Training Manifest)",
+            "## 3. Class Imbalance Validation Ablation (Leak-Free Validation Split)",
             "",
             "| Model | Val Unweighted F1 (0.5) | Val Balanced F1 (0.5) | Val Calibrated F1 | Val Calibrated FPR |",
             "|---|---:|---:|---:|---:|",
@@ -142,9 +168,17 @@ def evaluate_all(
     x_rest = extractor.transform(rest_texts)
     y_rest = np.array([int(r["label"]) for r in rest_rows], dtype=np.int64)
 
+    dataset_stats_path = processed_dir / "dataset_stats.json"
+    dataset_summary = (
+        json.loads(dataset_stats_path.read_text(encoding="utf-8"))
+        if dataset_stats_path.exists()
+        else None
+    )
+
     report: dict[str, Any] = {
         "offline_test_rows": int(len(y_test)),
         "rest_eval_rows": int(len(y_rest)),
+        "dataset_summary": dataset_summary,
         "models": {},
     }
 

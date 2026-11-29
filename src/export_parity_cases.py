@@ -30,7 +30,6 @@ def build_parity_requests() -> list[dict[str, str]]:
         {"method": "PUT", "path": "/api/v1/profile", "query_string": "v=2", "body": '{"links": ["https://a.example?x=1", "https://b.example"], "count": 0}'},
         {"method": "DELETE", "path": "/api/v1/sessions/abc-123", "query_string": "", "body": ""},
     ]
-    # Pad to 50 with deterministic variations
     for idx in range(30):
         if idx % 3 == 0:
             cases.append(
@@ -64,16 +63,18 @@ def build_parity_requests() -> list[dict[str, str]]:
 
 
 def main() -> None:
-    spec_path = Path("artifacts/feature_spec.json")
-    out_path = Path("tests/fixtures/parity_cases.json")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fixtures_dir = Path("tests/fixtures")
+    fixtures_dir.mkdir(parents=True, exist_ok=True)
+    spec_out = fixtures_dir / "parity_spec.json"
+    cases_out = fixtures_dir / "parity_cases.json"
 
-    extractor = FeatureExtractor.load_spec(spec_path)
     requests_list = build_parity_requests()
     canonical_texts = [
         canonicalize_request(r["method"], r["path"], r["query_string"], r["body"])
         for r in requests_list
     ]
+    extractor = FeatureExtractor(max_features=1000).fit(canonical_texts)
+    extractor.save_spec(spec_out)
     matrix = extractor.transform(canonical_texts).toarray()
 
     payload = [
@@ -84,8 +85,8 @@ def main() -> None:
         }
         for i, (req, text) in enumerate(zip(requests_list, canonical_texts))
     ]
-    out_path.write_text(json.dumps(payload), encoding="utf-8")
-    print(f"Exported {len(payload)} parity cases to {out_path}")
+    cases_out.write_text(json.dumps(payload), encoding="utf-8")
+    print(f"Exported self-contained parity spec ({spec_out}) and {len(payload)} cases ({cases_out})")
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ import { extractFeatures, loadFeatureSpec } from "../src/features.js";
 
 describe("Python <-> TypeScript feature parity", () => {
   it("matches Python float32[1008] vectors within 1e-5 across 50 edge cases", () => {
-    const spec = loadFeatureSpec(resolve("..", "artifacts", "feature_spec.json"));
+    const spec = loadFeatureSpec(resolve("..", "tests", "fixtures", "parity_spec.json"));
     const cases = JSON.parse(
       readFileSync(resolve("..", "tests", "fixtures", "parity_cases.json"), "utf-8")
     );
