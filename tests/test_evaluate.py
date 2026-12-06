@@ -3,7 +3,13 @@ from pathlib import Path
 
 import numpy as np
 
-from src.evaluate import _render_markdown, compute_metrics, evaluate_all
+from src.evaluate import (
+    _compute_attack_breakdown,
+    _compute_source_breakdown,
+    _render_markdown,
+    compute_metrics,
+    evaluate_all,
+)
 from src.rest_eval_gen import generate_rest_eval_dataset
 
 
@@ -51,3 +57,20 @@ def test_render_markdown_includes_dataset_summary() -> None:
     assert "132304" in md
     assert Path("src/evaluate.py").exists()
     assert callable(evaluate_all)
+
+
+def test_source_and_attack_breakdowns() -> None:
+    y_test = np.array([0, 1, 0, 1])
+    probs = np.array([0.1, 0.9, 0.8, 0.2])
+    sources = np.array(["csic2010", "csic2010", "srbh2020", "srbh2020"])
+    src_out = _compute_source_breakdown(y_test, probs, sources, tau=0.5)
+    assert src_out["csic2010"]["calibrated"]["accuracy"] == 1.0
+    assert src_out["srbh2020"]["calibrated"]["accuracy"] == 0.0
+
+    y_rest = np.array([0, 1, 1])
+    p_rest = np.array([0.9, 0.8, 0.2])
+    atk_types = ["normal", "sqli", "xss"]
+    atk_out = _compute_attack_breakdown(y_rest, p_rest, atk_types, tau=0.5)
+    assert atk_out["normal"]["fpr_calibrated"] == 1.0
+    assert atk_out["sqli"]["recall_calibrated"] == 1.0
+    assert atk_out["xss"]["recall_calibrated"] == 0.0

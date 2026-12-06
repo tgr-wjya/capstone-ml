@@ -17,7 +17,18 @@ from sklearn.metrics import (
     roc_auc_score,
 )
 
-from src.features import FeatureExtractor, canonicalize_request
+from src.features import DENSE_DIM, FeatureExtractor, canonicalize_request, compute_dense_features
+
+_DENSE_FEATURE_NAMES = (
+    "shannon_entropy",
+    "total_length",
+    "max_token_length",
+    "digit_ratio",
+    "special_char_ratio",
+    "sql_kw_count",
+    "xss_kw_count",
+    "kw_density",
+)
 
 
 def compute_metrics(
@@ -60,6 +71,140 @@ def _predict_onnx_batched(
 def _metric_delta(rest_m: dict, off_m: dict) -> dict[str, float]:
     keys = ("accuracy", "precision", "recall", "f1", "roc_auc", "fpr")
     return {k: round(float(rest_m[k]) - float(off_m[k]), 5) for k in keys}
+
+
+def _compute_source_breakdown(
+    y_test: np.ndarray,
+    off_probs: np.ndarray,
+    sources: np.ndarray | None,
+    tau: float,
+) -> dict[str, Any]:
+    """Evaluate offline test metrics per dataset source (e.g., csic2010 vs. srbh2020)."""
+    if sources is None:
+        return {}
+    out: dict[str, Any] = {}
+    for src in sorted({str(s) for s in sources}):
+        mask = sources == src
+        if not np.any(mask):
+            continue
+        out[src] = {
+            "count": int(mask.sum()),
+            "default_05": compute_metrics(y_test[mask], off_probs[mask], threshold=0.5),
+            "calibrated": compute_metrics(y_test[mask], off_probs[mask], threshold=tau),
+        }
+    return out
+
+
+def _compute_attack_breakdown(
+    y_rest: np.ndarray,
+    rest_probs: np.ndarray,
+    attack_types: list[str],
+    tau: float,
+) -> dict[str, Any]:
+    """Break down REST eval performance by attack_type (normal FPR, sqli/xss recall)."""
+    types_arr = np.array(attack_types)
+    out: dict[str, Any] = {}
+    for label_type in sorted({t for t in attack_types if t}):
+        mask = types_arr == label_type
+        y_sub = y_rest[mask]
+        p_sub = rest_probs[mask]
+        count = int(mask.sum())
+        pred_def = (p_sub >= 0.5).astype(np.int64)
+        pred_cal = (p_sub >= tau).astype(np.int64)
+        if label_type == "normal" or int((y_sub == 0).sum()) == count:
+            fp_def = int((pred_def == 1).sum())
+            fp_cal = int((pred_cal == 1).sum())
+            out[label_type] = {
+                "count": count,
+                "fp_default": fp_def,
+                "fpr_default": round(fp_def / max(count, 1), 5),
+                "fp_calibrated": fp_cal,
+                "fpr_calibrated": round(fp_cal / max(count, 1), 5),
+            }
+        else:
+            tp_def = int((pred_def == 1).sum())
+            tp_cal = int((pred_cal == 1).sum())
+            out[label_type] = {
+                "count": count,
+                "tp_default": tp_def,
+                "recall_default": round(tp_def / max(count, 1), 5),
+                "tp_calibrated": tp_cal,
+                "recall_calibrated": round(tp_cal / max(count, 1), 5),
+            }
+    return out
+
+
+def _summarize_dense_matrix(mat: np.ndarray) -> dict[str, dict[str, float]]:
+    if len(mat) == 0:
+        return {}
+    summary: dict[str, dict[str, float]] = {}
+    for idx, name in enumerate(_DENSE_FEATURE_NAMES):
+        col = mat[:, idx]
+        summary[name] = {
+            "mean": round(float(np.mean(col)), 5),
+            "median": round(float(np.median(col)), 5),
+            "p95": round(float(np.percentile(col, 95)), 5),
+        }
+    return summary
+
+
+def _compute_benign_feature_shift(
+    extractor: FeatureExtractor,
+    off_benign_texts: list[str],
+    rest_benign_texts: list[str],
+) -> dict[str, Any]:
+    """Compare dense lexical feature distributions on benign offline vs. REST JSON requests."""
+    off_mat = (
+        np.vstack([compute_dense_features(t, extractor._sql_regex, extractor._xss_regex) for t in off_benign_texts])
+        if off_benign_texts
+        else np.zeros((0, DENSE_DIM), dtype=np.float32)
+    )
+    rest_mat = (
+        np.vstack([compute_dense_features(t, extractor._sql_regex, extractor._xss_regex) for t in rest_benign_texts])
+        if rest_benign_texts
+        else np.zeros((0, DENSE_DIM), dtype=np.float32)
+    )
+    return {
+        "offline_benign_count": int(len(off_benign_texts)),
+        "rest_benign_count": int(len(rest_benign_texts)),
+        "offline_benign": _summarize_dense_matrix(off_mat),
+        "rest_benign": _summarize_dense_matrix(rest_mat),
+    }
+
+
+def _collect_rest_fp_examples(
+    extractor: FeatureExtractor,
+    rest_rows: list[dict[str, Any]],
+    rest_texts: list[str],
+    y_rest: np.ndarray,
+    rest_probs: np.ndarray,
+    tau: float,
+    limit: int = 5,
+) -> list[dict[str, Any]]:
+    """Collect highest-confidence benign REST JSON requests falsely blocked at threshold tau."""
+    candidates: list[tuple[float, int]] = []
+    for idx, (y_val, prob) in enumerate(zip(y_rest.tolist(), rest_probs.tolist())):
+        if y_val == 0 and prob >= tau:
+            candidates.append((float(prob), idx))
+    candidates.sort(key=lambda item: item[0], reverse=True)
+
+    examples: list[dict[str, Any]] = []
+    for prob, idx in candidates[:limit]:
+        row = rest_rows[idx]
+        text = rest_texts[idx]
+        dense = compute_dense_features(text, extractor._sql_regex, extractor._xss_regex)
+        examples.append(
+            {
+                "method": row.get("method", ""),
+                "path": row.get("path", ""),
+                "prob": round(prob, 5),
+                "canonical_preview": text[:180],
+                "dense_features": {
+                    name: round(float(dense[i]), 5) for i, name in enumerate(_DENSE_FEATURE_NAMES)
+                },
+            }
+        )
+    return examples
 
 
 def _render_markdown(report: dict[str, Any]) -> str:
@@ -142,6 +287,85 @@ def _render_markdown(report: dict[str, Any]) -> str:
             f"{data['val_balanced_calibrated']['f1']:.4f} | "
             f"{data['val_balanced_calibrated']['fpr']:.4f} |"
         )
+
+    if any("offline_by_source" in d for d in report["models"].values()):
+        lines.extend(
+            [
+                "",
+                "## 4. Offline Test Breakdown by Source (Calibrated Threshold)",
+                "",
+                "| Model | Source | Rows | Accuracy | Precision | Recall | F1 | FPR |",
+                "|---|---|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for model_name, data in report["models"].items():
+            for src, src_data in data.get("offline_by_source", {}).items():
+                m = src_data["calibrated"]
+                lines.append(
+                    f"| {model_name.upper()} | {src} | {src_data['count']} | "
+                    f"{m['accuracy']:.4f} | {m['precision']:.4f} | {m['recall']:.4f} | "
+                    f"{m['f1']:.4f} | {m['fpr']:.4f} |"
+                )
+
+    if any("rest_by_attack_type" in d for d in report["models"].values()):
+        lines.extend(
+            [
+                "",
+                "## 5. REST Eval Breakdown by Traffic Class (Calibrated Threshold)",
+                "",
+                "| Model | Normal FPR (FP/250) | SQLi Recall (TP/SQLi) | XSS Recall (TP/XSS) |",
+                "|---|---:|---:|---:|",
+            ]
+        )
+        for model_name, data in report["models"].items():
+            atk = data.get("rest_by_attack_type", {})
+            norm = atk.get("normal", {})
+            sqli = atk.get("sqli", {})
+            xss = atk.get("xss", {})
+            lines.append(
+                f"| {model_name.upper()} | "
+                f"{norm.get('fpr_calibrated', 0.0):.4f} ({norm.get('fp_calibrated', 0)}/{norm.get('count', 0)}) | "
+                f"{sqli.get('recall_calibrated', 0.0):.4f} ({sqli.get('tp_calibrated', 0)}/{sqli.get('count', 0)}) | "
+                f"{xss.get('recall_calibrated', 0.0):.4f} ({xss.get('tp_calibrated', 0)}/{xss.get('count', 0)}) |"
+            )
+
+    shift = report.get("benign_feature_shift")
+    if shift and shift.get("offline_benign") and shift.get("rest_benign"):
+        lines.extend(
+            [
+                "",
+                "## 6. Benign Feature Distribution Shift (Offline Test vs. REST JSON)",
+                "",
+                "| Feature | Offline Mean (Median) | REST JSON Mean (Median) | Offline p95 | REST JSON p95 |",
+                "|---|---:|---:|---:|---:|",
+            ]
+        )
+        for feat_name in _DENSE_FEATURE_NAMES:
+            off_s = shift["offline_benign"][feat_name]
+            rest_s = shift["rest_benign"][feat_name]
+            lines.append(
+                f"| {feat_name} | {off_s['mean']:.4f} ({off_s['median']:.4f}) | "
+                f"{rest_s['mean']:.4f} ({rest_s['median']:.4f}) | "
+                f"{off_s['p95']:.4f} | {rest_s['p95']:.4f} |"
+            )
+
+    if any("offline_test" in d for d in report["models"].values()):
+        lines.extend(
+            [
+                "",
+                "## 7. Confusion Matrix Counts (Calibrated Threshold)",
+                "",
+                "| Model | Split | TP | FP | TN | FN |",
+                "|---|---|---:|---:|---:|---:|",
+            ]
+        )
+        for model_name, data in report["models"].items():
+            for split_name in ("offline_test", "rest_eval"):
+                m = data[split_name]["calibrated"]
+                lines.append(
+                    f"| {model_name.upper()} | {split_name} | {m['tp']} | {m['fp']} | {m['tn']} | {m['fn']} |"
+                )
+
     lines.append("")
     return "\n".join(lines)
 
@@ -153,8 +377,10 @@ def evaluate_all(
     manifest = json.loads((artifacts_dir / "model_manifest.json").read_text(encoding="utf-8"))
 
     test_df = pd.read_parquet(processed_dir / "test.parquet")
-    x_test = extractor.transform(test_df["canonical_text"].tolist())
+    off_texts = test_df["canonical_text"].tolist()
+    x_test = extractor.transform(off_texts)
     y_test = test_df["label"].to_numpy(dtype=np.int64)
+    off_sources = test_df["source"].to_numpy() if "source" in test_df.columns else None
 
     rest_rows = [
         json.loads(line)
@@ -167,6 +393,10 @@ def evaluate_all(
     ]
     x_rest = extractor.transform(rest_texts)
     y_rest = np.array([int(r["label"]) for r in rest_rows], dtype=np.int64)
+    rest_attack_types = [
+        str(r.get("attack_type") or ("normal" if int(r["label"]) == 0 else "attack"))
+        for r in rest_rows
+    ]
 
     dataset_stats_path = processed_dir / "dataset_stats.json"
     dataset_summary = (
@@ -175,10 +405,16 @@ def evaluate_all(
         else None
     )
 
+    off_benign_texts = [t for t, y in zip(off_texts, y_test.tolist()) if y == 0]
+    rest_benign_texts = [t for t, y in zip(rest_texts, y_rest.tolist()) if y == 0]
+
     report: dict[str, Any] = {
         "offline_test_rows": int(len(y_test)),
         "rest_eval_rows": int(len(y_rest)),
         "dataset_summary": dataset_summary,
+        "benign_feature_shift": _compute_benign_feature_shift(
+            extractor, off_benign_texts, rest_benign_texts
+        ),
         "models": {},
     }
 
@@ -205,6 +441,13 @@ def evaluate_all(
                 "default_05": _metric_delta(rest_def, off_def),
                 "calibrated": _metric_delta(rest_cal, off_cal),
             },
+            "offline_by_source": _compute_source_breakdown(y_test, off_probs, off_sources, tau),
+            "rest_by_attack_type": _compute_attack_breakdown(
+                y_rest, rest_probs, rest_attack_types, tau
+            ),
+            "rest_fp_examples": _collect_rest_fp_examples(
+                extractor, rest_rows, rest_texts, y_rest, rest_probs, tau, limit=5
+            ),
         }
 
     reports_dir = artifacts_dir / "reports"

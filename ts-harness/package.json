@@ -7,6 +7,7 @@
     "test": "vitest run",
     "parity": "tsx src/parity.ts",
     "bench": "tsx src/bench.ts",
+    "bench:bun": "bun run src/bench.ts --out latency_report_bun.json",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
